@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import android.app.Activity;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -20,9 +21,9 @@ import android.window.OnBackInvokedDispatcher;
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
 public final class MainActivity extends Activity {
+    private static final String TAG = "iDroid";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
-
     private PanelLink link;
     private AudioLink sound;
     private CameraLink camera;
@@ -92,47 +93,71 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
-    private void backWithoutGesture() {
+    /**
+     * A back with no live gesture progress: synthesize iOS's left-edge back, or leave the app if
+     * iOS is not up. A watch has no left-edge back (its case's controls are its own), so there
+     * it does nothing, as before.
+     */
+    private void backWithoutGesture(float touchY) {
         if (!panel.showsIos()) moveTaskToBack(true);
+        else if (!watch) panel.backSwipe(touchY);
     }
 
     /**
-     * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
-     * the finger moves from the moment it takes the gesture, and the panel's finger moves with
-     * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
-     * no gesture (the button, which gets onBackInvoked alone) are backWithoutGesture: nothing,
-     * or with no iOS on the panel, out of the app.
+     * Android's back gesture (from either edge) becomes iOS's left-edge swipe. When the
+     * system streams live progress (onBackProgressed), the panel's finger follows it 1:1;
+     * when an OEM gesture handler (such as ColorOS) or a back button invokes back without
+     * streaming progress, a clean left-edge swipe is synthesized on invoke so iOS still
+     * pops the navigation stack. With no iOS on the panel, back leaves the app.
      */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
-                    private boolean following;  // a gesture under way, which iOS takes
+                    private boolean armed;       // onBackStarted saw iOS on the panel
+                    private boolean progressed;  // live progress events are driving a panel finger
+                    private boolean fromRight;   // gesture started from the right edge
+                    private float startY = -1f;  // touch Y where the back gesture began
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        armed = panel.showsIos();
+                        progressed = false;
+                        fromRight = e.getSwipeEdge() == BackEvent.EDGE_RIGHT;
+                        startY = e.getTouchY();
+                        Log.d(TAG, "back started: edge=" + e.getSwipeEdge()
+                                + " x=" + e.getTouchX() + " y=" + e.getTouchY()
+                                + " progress=" + e.getProgress() + " armed=" + armed);
                     }
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (following) panel.backMove(e.getTouchX(), e.getTouchY());
+                        if (!armed) return;
+                        if (!progressed) {
+                            if (e.getProgress() > 0.01f || panel.backInward(e.getTouchX(), fromRight) > 0.015f)
+                                progressed = panel.backStart(e.getTouchX(), e.getTouchY(), fromRight);
+                        } else {
+                            panel.backMove(e.getTouchX(), e.getTouchY(), fromRight);
+                        }
                     }
 
                     @Override
                     public void onBackCancelled() {
-                        if (following) panel.backEnd(false);
-                        following = false;
+                        if (progressed) panel.backEnd(false);
+                        armed = false;
+                        progressed = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
-                        boolean wasFollowing = following;
-                        following = false;
-                        if (wasFollowing) panel.backEnd(true);
-                        else backWithoutGesture();
+                        boolean wasProgressed = progressed;
+                        boolean wasArmed = armed;
+                        float y = startY;
+                        armed = false;
+                        progressed = false;
+                        Log.d(TAG, "back invoked: progressed=" + wasProgressed + " armed=" + wasArmed + " y=" + y);
+                        if (wasProgressed) panel.backEnd(true);
+                        else backWithoutGesture(wasArmed ? y : -1f);
                     }
                 });
     }
@@ -141,7 +166,7 @@ public final class MainActivity extends Activity {
     @android.annotation.TargetApi(33)
     private void takeBack() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                this::backWithoutGesture);
+                () -> backWithoutGesture(-1f));
     }
 
     @Override
@@ -149,7 +174,7 @@ public final class MainActivity extends Activity {
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backWithoutGesture();
+            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backWithoutGesture(-1f);
             return true;
         }
         int usage;

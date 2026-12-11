@@ -719,18 +719,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** A finger slot held by the back swipe, not by a pointer. */
     private static final int SYNTHETIC = -2;
     /** Where a committed back's finger leaves the glass, at least: past iOS's halfway. */
-    private static final float BACK_COMMIT_X = 0.6f;
-    private static final int BACK_END_STEPS = 4;
+    private static final float BACK_COMMIT_X = 0.68f;
+    private static final int BACK_END_STEPS = 5;
     private static final long BACK_END_STEP_MS = 12;
+    private static final int BACK_SWIPE_STEPS = 8;
+    private static final long BACK_SWIPE_STEP_MS = 12;
     private int backFinger = -1;       // main thread: the slot of the swipe under way
     private boolean backEnding;        // main thread: it is moving to its end
     private float backX, backY;        // where it is on the panel, 0..1
+
+    /** How far inward from the gesture's edge (0..1 of the panel's width) touchX is. */
+    float backInward(float touchX, boolean fromRight) {
+        synchronized (lock) {
+            if (screen.width() <= 0) return 0f;
+            float x = fromRight ? (screen.right - touchX) / screen.width()
+                                : (touchX - screen.left) / screen.width();
+            return Math.max(0f, Math.min(1f, x));
+        }
+    }
 
     /**
      * A back gesture begins from the left or the right edge, the finger at (touchX, touchY)
      * on this view. False if there is no iOS on the panel to take it.
      */
-    boolean backStart(float touchX, float touchY) {
+    boolean backStart(float touchX, float touchY, boolean fromRight) {
         if (!showsIos()) return false;
         if (backFinger >= 0) return true;  // the last one is still ending
         int f = fingerOf(SYNTHETIC, true);
@@ -738,21 +750,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         backFinger = f;
         backEnding = false;
         backX = 0f;
-        backY = panelY(touchY);
+        backY = Math.max(0.05f, Math.min(0.95f, panelY(touchY)));
         link.touch(0, f, PanelLink.DOWN, 0f, backY);  // at the rim: iOS sees a finger come in over the edge
-        backMove(touchX, touchY);
+        backMove(touchX, touchY, fromRight);
         return true;
     }
 
     /** The finger moved: as far from the panel's left edge as it is from the edge it came in at. */
-    void backMove(float touchX, float touchY) {
+    void backMove(float touchX, float touchY, boolean fromRight) {
         if (!backHeld() || backEnding) return;
-        float x;
-        synchronized (lock) {
-            x = (touchX - screen.left) / screen.width();
-        }
-        backX = Math.max(0f, Math.min(1f, x));
-        backY = panelY(touchY);
+        backX = backInward(touchX, fromRight);
+        backY = Math.max(0.05f, Math.min(0.95f, panelY(touchY)));
         link.touch(0, backFinger, PanelLink.MOVE, backX, backY);
     }
 
@@ -776,8 +784,40 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     link.touch(0, f, PanelLink.UP, backX, backY);
                     pointerOfFinger[f] = -1;
                     backFinger = -1;
+                    backEnding = false;
                 }
             }, s * BACK_END_STEP_MS);
+        }
+    }
+
+    /**
+     * Synthesizes a complete iOS left-edge back swipe when Android delivers back without live
+     * progress events (e.g. ColorOS side-gesture handler or a back button).
+     */
+    void backSwipe(float touchY) {
+        if (!showsIos()) return;
+        if (backFinger >= 0) return;  // a swipe is already under way
+        int f = fingerOf(SYNTHETIC, true);
+        if (f < 0) return;  // every finger down
+        backFinger = f;
+        backEnding = true;
+        backX = 0f;
+        float y = touchY >= 0f ? panelY(touchY) : 0.5f;
+        backY = Math.max(0.20f, Math.min(0.80f, y));
+        link.touch(0, f, PanelLink.DOWN, 0f, backY);  // at the rim: sets kFromEdgeTip
+        for (int s = 1; s <= BACK_SWIPE_STEPS; ++s) {
+            final int step = s;
+            postDelayed(() -> {
+                if (backFinger != f || !backHeld()) return;
+                backX = BACK_COMMIT_X * step / BACK_SWIPE_STEPS;
+                link.touch(0, f, PanelLink.MOVE, backX, backY);
+                if (step == BACK_SWIPE_STEPS) {
+                    link.touch(0, f, PanelLink.UP, backX, backY);
+                    pointerOfFinger[f] = -1;
+                    backFinger = -1;
+                    backEnding = false;
+                }
+            }, s * BACK_SWIPE_STEP_MS);
         }
     }
 
